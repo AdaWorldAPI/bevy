@@ -8,7 +8,7 @@ use super::shader_flags::BORDER_ALL;
 use crate::clipping::clip_polygon;
 use crate::*;
 use bevy_asset::*;
-use bevy_color::{ColorToComponents, Hsla, Hsva, LinearRgba, Oklaba, Oklcha, Srgba};
+use bevy_color::{ColorToComponents, Hsla, Hsva, LinearRgba, Okhsla, Oklaba, Oklcha, Srgba};
 use bevy_ecs::{
     prelude::Component,
     system::{
@@ -35,7 +35,7 @@ use bevy_sprite::BorderRect;
 use bevy_ui::{
     BackgroundGradient, BorderGradient, ColorStop, ComputedStackIndex, ComputedUiRenderTargetInfo,
     ConicGradient, Gradient, InterpolationColorSpace, LinearGradient, RadialGradient,
-    ResolvedBorderRadius, Val,
+    ResolvedBorderRadius, Val, ValContext,
 };
 use bevy_utils::default;
 use bytemuck::{Pod, Zeroable};
@@ -183,6 +183,8 @@ impl SpecializedRenderPipeline for GradientPipeline {
             InterpolationColorSpace::Oklaba => "IN_OKLAB",
             InterpolationColorSpace::Oklcha => "IN_OKLCH",
             InterpolationColorSpace::OklchaLong => "IN_OKLCH_LONG",
+            InterpolationColorSpace::Okhsla => "IN_OKHSL",
+            InterpolationColorSpace::OkhslaLong => "IN_OKHSL_LONG",
             InterpolationColorSpace::Srgba => "IN_SRGB",
             InterpolationColorSpace::LinearRgba => "IN_LINEAR_RGB",
             InterpolationColorSpace::Hsla => "IN_HSL",
@@ -290,9 +292,8 @@ fn interpolate_color_stops(stops: &mut [(LinearRgba, f32, f32)], min: f32, max: 
 
 fn compute_color_stops(
     stops: &[ColorStop],
-    scale_factor: f32,
+    context: &ValContext,
     length: f32,
-    target_size: Vec2,
     scratch: &mut Vec<(LinearRgba, f32, f32)>,
 ) -> Vec<(LinearRgba, f32, f32)> {
     let mut extracted_color_stops = vec![];
@@ -300,7 +301,7 @@ fn compute_color_stops(
     // resolve the physical distances of explicit stops and sort them
     scratch.extend(stops.iter().filter_map(|stop| {
         stop.point
-            .resolve(scale_factor, length, target_size)
+            .resolve(context, length)
             .ok()
             .map(|physical_point| (stop.color.to_linear(), physical_point, stop.hint))
     }));
@@ -432,6 +433,10 @@ pub fn extract_gradients(
             commands.entity(render_entity).despawn();
         }
 
+        let Some(stack_index) = stack_index.get() else {
+            continue;
+        };
+
         // Skip invisible images
         if !inherited_visibility.get() {
             continue;
@@ -444,6 +449,12 @@ pub fn extract_gradients(
             *camera_entity = extracted_camera_entity;
         }
 
+        let context = ValContext::new(
+            target.scale_factor(),
+            target.physical_size().as_vec2(),
+            uinode.em_size,
+            uinode.rem_size,
+        );
         for (gradients, node_type) in [
             (gradient.map(|g| &g.0), NodeType::Rect),
             (gradient_border.map(|g| &g.0), NodeType::Border(BORDER_ALL)),
@@ -466,9 +477,8 @@ pub fn extract_gradients(
                             ColorStop::new(color, Val::Percent(0.0)),
                             ColorStop::new(color, Val::Percent(100.0)),
                         ],
-                        target.scale_factor(),
+                        &context,
                         length,
-                        target.physical_size().as_vec2(),
                         &mut sorted_stops,
                     );
                     extracted_gradients
@@ -479,7 +489,7 @@ pub fn extract_gradients(
                         .insert(
                             commands.spawn_empty().id(),
                             ExtractedGradient {
-                                stack_index: stack_index.0,
+                                stack_index,
                                 transform: transform.into(),
                                 stops: extracted_stops,
                                 rect: Rect {
@@ -504,13 +514,8 @@ pub fn extract_gradients(
                     }) => {
                         let length = compute_gradient_line_length(*angle, uinode.size);
 
-                        let extracted_stops = compute_color_stops(
-                            stops,
-                            target.scale_factor(),
-                            length,
-                            target.physical_size().as_vec2(),
-                            &mut sorted_stops,
-                        );
+                        let extracted_stops =
+                            compute_color_stops(stops, &context, length, &mut sorted_stops);
 
                         extracted_gradients
                             .items
@@ -520,7 +525,7 @@ pub fn extract_gradients(
                             .insert(
                                 commands.spawn_empty().id(),
                                 ExtractedGradient {
-                                    stack_index: stack_index.0,
+                                    stack_index,
                                     transform: transform.into(),
                                     stops: extracted_stops,
                                     rect: Rect {
@@ -542,28 +547,14 @@ pub fn extract_gradients(
                         shape,
                         stops,
                     }) => {
-                        let c = center.resolve(
-                            target.scale_factor(),
-                            uinode.size,
-                            target.physical_size().as_vec2(),
-                        );
+                        let c = center.resolve(&context, uinode.size);
 
-                        let size = shape.resolve(
-                            c,
-                            target.scale_factor(),
-                            uinode.size,
-                            target.physical_size().as_vec2(),
-                        );
+                        let size = shape.resolve(&context, uinode.size, c);
 
                         let length = size.x;
 
-                        let computed_stops = compute_color_stops(
-                            stops,
-                            target.scale_factor(),
-                            length,
-                            target.physical_size().as_vec2(),
-                            &mut sorted_stops,
-                        );
+                        let computed_stops =
+                            compute_color_stops(stops, &context, length, &mut sorted_stops);
 
                         extracted_gradients
                             .items
@@ -573,7 +564,7 @@ pub fn extract_gradients(
                             .insert(
                                 commands.spawn_empty().id(),
                                 ExtractedGradient {
-                                    stack_index: stack_index.0,
+                                    stack_index,
                                     transform: transform.into(),
                                     stops: computed_stops,
                                     rect: Rect {
@@ -595,11 +586,7 @@ pub fn extract_gradients(
                         position: center,
                         stops,
                     }) => {
-                        let g_start = center.resolve(
-                            target.scale_factor(),
-                            uinode.size,
-                            target.physical_size().as_vec2(),
-                        );
+                        let g_start = center.resolve(&context, uinode.size);
 
                         // sort the explicit stops
                         sorted_stops.extend(stops.iter().filter_map(|stop| {
@@ -632,7 +619,7 @@ pub fn extract_gradients(
                             .insert(
                                 commands.spawn_empty().id(),
                                 ExtractedGradient {
-                                    stack_index: stack_index.0,
+                                    stack_index,
                                     transform: transform.into(),
                                     stops: extracted_color_stops,
                                     rect: Rect {
@@ -786,6 +773,15 @@ fn convert_color_to_space(color: LinearRgba, space: InterpolationColorSpace) -> 
                 // The shader expects normalized hues
                 oklcha.hue / 360.,
                 oklcha.alpha,
+            ]
+        }
+        InterpolationColorSpace::Okhsla | InterpolationColorSpace::OkhslaLong => {
+            let okhsla: Okhsla = color.into();
+            [
+                okhsla.hue / 360.,
+                okhsla.saturation,
+                okhsla.lightness,
+                okhsla.alpha,
             ]
         }
         InterpolationColorSpace::Srgba => {
